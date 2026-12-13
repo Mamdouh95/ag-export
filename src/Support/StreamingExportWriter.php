@@ -197,18 +197,18 @@ class StreamingExportWriter
      * @param  array<int, mixed>  $values
      * @return array<int, Cell>
      */
-    protected function cells(array $values): array
+    protected function cells(array $values, ?Style $style = null): array
     {
         $cells = [];
 
         foreach ($values as $value) {
             $cells[] = match (true) {
-                $value === null, $value === '' => new Cell\EmptyCell(null, null),
-                is_bool($value) => new Cell\BooleanCell($value, null),
-                is_int($value), is_float($value) => new Cell\NumericCell($value, null),
-                $value instanceof \DateTimeInterface => new Cell\DateTimeCell($value, $this->dateStyle()),
-                is_string($value) => new Cell\StringCell($value, null),
-                default => new Cell\StringCell($this->stringify($value), null),
+                $value === null, $value === '' => new Cell\EmptyCell(null, $style),
+                is_bool($value) => new Cell\BooleanCell($value, $style),
+                is_int($value), is_float($value) => new Cell\NumericCell($value, $style),
+                $value instanceof \DateTimeInterface => new Cell\DateTimeCell($value, $style ?? $this->dateStyle()),
+                is_string($value) => new Cell\StringCell($value, $style),
+                default => new Cell\StringCell($this->stringify($value), $style),
             };
         }
 
@@ -223,16 +223,32 @@ class StreamingExportWriter
     {
         static $style = null;
 
-        return $style ??= (new Style)->setFormat(
-            (string) config('exports.stream.date_format', 'yyyy-mm-dd hh:mm')
-        );
+        $format = (string) config('exports.stream.date_format', 'yyyy-mm-dd hh:mm');
+
+        return $style ??= self::openSpout5()
+            ? new Style(format: $format)
+            : (new Style)->setFormat($format);
     }
 
     protected function headingStyle(): Style
     {
         static $style = null;
 
-        return $style ??= (new Style)->setFontBold();
+        return $style ??= self::openSpout5()
+            ? new Style(fontBold: true)
+            : (new Style)->setFontBold();
+    }
+
+    /**
+     * OpenSpout 5 made styles, options and sheet views immutable (constructor
+     * arguments and with*() instead of set*()), and dropped the row-level
+     * style argument. Both majors are supported; this picks the API.
+     */
+    protected static function openSpout5(): bool
+    {
+        static $v5 = null;
+
+        return $v5 ??= method_exists(Style::class, 'withFontBold');
     }
 
     protected function makeWriter(object $export, string $format): WriterInterface
@@ -241,20 +257,33 @@ class StreamingExportWriter
 
         return match ($format) {
             'csv' => new CsvWriter($this->csvOptions($export)),
-            'xlsx' => new XlsxWriter(tap(new XlsxOptions, function (XlsxOptions $options) use ($tempFolder) {
-                if ($tempFolder) {
-                    $options->setTempFolder($tempFolder);
-                }
-            })),
-            'ods' => new OdsWriter(tap(new OdsOptions, function (OdsOptions $options) use ($tempFolder) {
-                if ($tempFolder) {
-                    $options->setTempFolder($tempFolder);
-                }
-            })),
+            'xlsx' => new XlsxWriter($this->sheetOptions(XlsxOptions::class, $tempFolder)),
+            'ods' => new OdsWriter($this->sheetOptions(OdsOptions::class, $tempFolder)),
             default => throw new RuntimeException(
                 "Streaming exports support xlsx, csv and ods. Got \"{$format}\"."
             ),
         };
+    }
+
+    /**
+     * @template T of XlsxOptions|OdsOptions
+     *
+     * @param  class-string<T>  $class
+     * @return T
+     */
+    protected function sheetOptions(string $class, ?string $tempFolder): object
+    {
+        if (self::openSpout5()) {
+            return $tempFolder ? new $class(tempFolder: $tempFolder) : new $class;
+        }
+
+        $options = new $class;
+
+        if ($tempFolder) {
+            $options->setTempFolder($tempFolder);
+        }
+
+        return $options;
     }
 
     /**
@@ -263,18 +292,27 @@ class StreamingExportWriter
      */
     protected function csvOptions(object $export): CsvOptions
     {
-        $options = new CsvOptions;
-
         $settings = method_exists($export, 'getCsvSettings') ? $export->getCsvSettings() : [];
 
-        $options->SHOULD_ADD_BOM = (bool) ($settings['use_bom'] ?? true);
+        $values = ['SHOULD_ADD_BOM' => (bool) ($settings['use_bom'] ?? true)];
 
         if (! empty($settings['delimiter'])) {
-            $options->FIELD_DELIMITER = $settings['delimiter'];
+            $values['FIELD_DELIMITER'] = $settings['delimiter'];
         }
 
         if (! empty($settings['enclosure'])) {
-            $options->FIELD_ENCLOSURE = $settings['enclosure'];
+            $values['FIELD_ENCLOSURE'] = $settings['enclosure'];
+        }
+
+        // OpenSpout 5's CsvOptions is readonly: values go through the constructor.
+        if (self::openSpout5()) {
+            return new CsvOptions(...$values);
+        }
+
+        $options = new CsvOptions;
+
+        foreach ($values as $key => $value) {
+            $options->{$key} = $value;
         }
 
         return $options;
@@ -288,9 +326,9 @@ class StreamingExportWriter
         if ($writer instanceof XlsxWriter) {
             $sheet = $writer->getCurrentSheet();
 
-            $sheet->setSheetView(
-                (new SheetView)->setRightToLeft($rightToLeft)->setFreezeRow(2)
-            );
+            $sheet->setSheetView(self::openSpout5()
+                ? new SheetView(rightToLeft: $rightToLeft, freezeRow: 2)
+                : (new SheetView)->setRightToLeft($rightToLeft)->setFreezeRow(2));
 
             if ($sheetNumber > 1) {
                 $sheet->setName('Sheet '.$sheetNumber);
@@ -298,7 +336,8 @@ class StreamingExportWriter
         }
 
         if ($headings !== []) {
-            $writer->addRow(new Row($this->cells($headings), $this->headingStyle()));
+            // Bold goes on each cell: OpenSpout 5 has no row-level style.
+            $writer->addRow(new Row($this->cells($headings, $this->headingStyle())));
         }
     }
 

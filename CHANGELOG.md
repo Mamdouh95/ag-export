@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.1
+
+### Changed
+
+- **OpenSpout 5 supported** (`openspout/openspout` `^4.28|^5.0`). OpenSpout 5
+  made styles, writer options and sheet views immutable and dropped the
+  row-level style argument; `StreamingExportWriter` now picks the API at
+  runtime, so apps already on OpenSpout 5 (e.g. Laravel 13 apps that use it
+  directly) can install the package. The bold heading row is now applied per
+  cell on both majors — same output.
+
 ## v0.5.0
 
 Makes the package usable from Vue / Inertia apps and Laravel 13.
